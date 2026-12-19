@@ -231,7 +231,8 @@ const LOGIN_SELECTORS = {
     user: 'input[name="email"], #email',
     pass: 'input[name="pass"], #pass',
     submit: 'button[name="login"], #loginbutton, button[type="submit"]',
-    otp: 'input[name="approvals_code"], input[type="text"], input[type="number"]',
+    otp: 'input[name="approvals_code"], input[name="code"], input[autocomplete="one-time-code"]',
+    continueBtn: 'button[name="submit[Continue]"], button:has-text("Continue"), button:has-text("متابعة"), button:has-text("Trust")',
   },
   google: {
     user: 'input[type="email"], #identifierId',
@@ -244,26 +245,26 @@ const LOGIN_SELECTORS = {
     user: 'input[name="email"], input[type="text"]',
     pass: 'input[type="password"]',
     submit: 'button[type="submit"]',
-    otp: 'input[type="text"], input[type="number"]',
+    otp: 'input[name="code"], input[autocomplete="one-time-code"]',
   },
   snapchat: {
     user: 'input[name="accountIdentifier"], input[type="text"]',
     pass: 'input[name="password"], input[type="password"]',
     submit: 'button[type="submit"]',
-    otp: 'input[type="text"], input[type="number"]',
+    otp: 'input[name="code"], input[autocomplete="one-time-code"]',
   },
   x: {
     user: 'input[autocomplete="username"], input[name="text"]',
     nextUser: 'button:has-text("Next"), button:has-text("التالي")',
     pass: 'input[name="password"], input[type="password"]',
     submit: 'button[data-testid="LoginForm_Login_Button"], button[type="submit"]',
-    otp: 'input[data-testid="ocfEnterTextTextInput"], input[type="text"]',
+    otp: 'input[data-testid="ocfEnterTextTextInput"]',
   },
   pinterest: {
     user: '#email, input[type="email"]',
     pass: '#password, input[type="password"]',
     submit: 'button[type="submit"]',
-    otp: 'input[type="text"], input[type="number"]',
+    otp: 'input[name="code"], input[autocomplete="one-time-code"]',
   },
 };
 
@@ -323,11 +324,15 @@ app.post('/session/login', authMiddleware, async (req, res) => {
     }
 
     const otpVisible = await page.locator(sel.otp).first().isVisible().catch(() => false);
+    const otpPrompt = otpVisible
+      ? (await page.locator('h2, h1, [role="heading"]').first().innerText().catch(() => ''))
+      : '';
     activeSessions.set(sessionKey, { context, page, platform, connected: false, updatedAt: Date.now() });
     return res.json({
       ok: true,
       connected: false,
       needs_otp: otpVisible,
+      otp_prompt: otpPrompt ? otpPrompt.trim().slice(0, 180) : null,
       url: page.url(),
     });
   } catch (err) {
@@ -346,7 +351,11 @@ app.post('/session/otp', authMiddleware, async (req, res) => {
     if (sel && sel.otp && await entry.page.locator(sel.otp).first().isVisible().catch(() => false)) {
       await entry.page.locator(sel.otp).first().fill(code);
       await entry.page.keyboard.press('Enter');
-      await entry.page.waitForTimeout(3500);
+      await entry.page.waitForTimeout(3000);
+      if (sel.continueBtn && await entry.page.locator(sel.continueBtn).first().isVisible().catch(() => false)) {
+        await entry.page.locator(sel.continueBtn).first().click();
+        await entry.page.waitForTimeout(2500);
+      }
     }
 
     const cookies = await entry.context.cookies();
