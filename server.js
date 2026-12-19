@@ -106,7 +106,10 @@ app.post('/session/start', authMiddleware, async (req, res) => {
       viewport: { width: 960, height: 640 },
       locale: req.body.locale === 'ar' ? 'ar-AE' : 'en-US',
     };
-    if (fs.existsSync(stateFile)) {
+    if (req.body.storage_state && typeof req.body.storage_state === 'object') {
+      fs.writeFileSync(stateFile, JSON.stringify(req.body.storage_state));
+      contextOptions.storageState = stateFile;
+    } else if (fs.existsSync(stateFile)) {
       contextOptions.storageState = stateFile;
     }
 
@@ -116,8 +119,9 @@ app.post('/session/start', authMiddleware, async (req, res) => {
 
     const cookies = await context.cookies();
     const connected = detectLoggedIn(platform, page.url(), cookies);
+    let storageState = null;
     if (connected) {
-      await context.storageState({ path: stateFile });
+      storageState = await context.storageState({ path: stateFile });
     }
 
     activeSessions.set(sessionKey, { context, page, platform, connected, updatedAt: Date.now() });
@@ -126,6 +130,7 @@ app.post('/session/start', authMiddleware, async (req, res) => {
     res.json({
       ok: true,
       connected,
+      storage_state: storageState,
       url: page.url(),
       screenshot: `data:image/jpeg;base64,${buf.toString('base64')}`,
     });
@@ -148,8 +153,9 @@ app.get('/session/viewport/:sessionKey', authMiddleware, async (req, res) => {
     const connected = detectLoggedIn(entry.platform, entry.page.url(), cookies);
     entry.connected = connected;
 
+    let storageState = null;
     if (connected) {
-      await entry.context.storageState({ path: storageFileFor(sessionKey) });
+      storageState = await entry.context.storageState({ path: storageFileFor(sessionKey) });
     }
 
     const buf = await entry.page.screenshot({ type: 'jpeg', quality: 75 });
@@ -157,6 +163,7 @@ app.get('/session/viewport/:sessionKey', authMiddleware, async (req, res) => {
       ok: true,
       active: true,
       connected,
+      storage_state: storageState,
       url: entry.page.url(),
       screenshot: `data:image/jpeg;base64,${buf.toString('base64')}`,
     });
@@ -185,14 +192,16 @@ app.post('/session/input/:sessionKey', authMiddleware, async (req, res) => {
     const cookies = await entry.context.cookies();
     const connected = detectLoggedIn(entry.platform, entry.page.url(), cookies);
     entry.connected = connected;
+    let storageState = null;
     if (connected) {
-      await entry.context.storageState({ path: storageFileFor(sessionKey) });
+      storageState = await entry.context.storageState({ path: storageFileFor(sessionKey) });
     }
 
     const buf = await entry.page.screenshot({ type: 'jpeg', quality: 75 });
     res.json({
       ok: true,
       connected,
+      storage_state: storageState,
       url: entry.page.url(),
       screenshot: `data:image/jpeg;base64,${buf.toString('base64')}`,
     });
