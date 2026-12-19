@@ -125,7 +125,7 @@ app.post('/session/start', authMiddleware, async (req, res) => {
     }
 
     activeSessions.set(sessionKey, { context, page, platform, connected, updatedAt: Date.now() });
-    const buf = await page.screenshot({ type: 'jpeg', quality: 90 });
+    const buf = await page.screenshot({ type: 'jpeg', quality: 65 });
 
     res.json({
       ok: true,
@@ -158,7 +158,7 @@ app.get('/session/viewport/:sessionKey', authMiddleware, async (req, res) => {
       storageState = await entry.context.storageState({ path: storageFileFor(sessionKey) });
     }
 
-    const buf = await entry.page.screenshot({ type: 'jpeg', quality: 90 });
+    const buf = await entry.page.screenshot({ type: 'jpeg', quality: 65 });
     res.json({
       ok: true,
       active: true,
@@ -181,12 +181,12 @@ app.post('/session/input/:sessionKey', authMiddleware, async (req, res) => {
     const { type, x, y, text, key } = req.body;
     if (type === 'click' && typeof x === 'number' && typeof y === 'number') {
       await entry.page.mouse.click(x, y);
-      await entry.page.waitForTimeout(350);
+      await entry.page.waitForTimeout(100);
     } else if (type === 'type' && typeof text === 'string') {
-      await entry.page.keyboard.type(text, { delay: 15 });
+      await entry.page.keyboard.type(text, { delay: 5 });
     } else if (type === 'key' && typeof key === 'string') {
       await entry.page.keyboard.press(key);
-      await entry.page.waitForTimeout(400);
+      await entry.page.waitForTimeout(120);
     }
 
     const cookies = await entry.context.cookies();
@@ -197,7 +197,7 @@ app.post('/session/input/:sessionKey', authMiddleware, async (req, res) => {
       storageState = await entry.context.storageState({ path: storageFileFor(sessionKey) });
     }
 
-    const buf = await entry.page.screenshot({ type: 'jpeg', quality: 90 });
+    const buf = await entry.page.screenshot({ type: 'jpeg', quality: 65 });
     res.json({
       ok: true,
       connected,
