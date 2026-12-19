@@ -125,7 +125,7 @@ app.post('/session/start', authMiddleware, async (req, res) => {
     }
 
     activeSessions.set(sessionKey, { context, page, platform, connected, updatedAt: Date.now() });
-    const buf = await page.screenshot({ type: 'jpeg', quality: 75 });
+    const buf = await page.screenshot({ type: 'jpeg', quality: 90 });
 
     res.json({
       ok: true,
@@ -158,7 +158,7 @@ app.get('/session/viewport/:sessionKey', authMiddleware, async (req, res) => {
       storageState = await entry.context.storageState({ path: storageFileFor(sessionKey) });
     }
 
-    const buf = await entry.page.screenshot({ type: 'jpeg', quality: 75 });
+    const buf = await entry.page.screenshot({ type: 'jpeg', quality: 90 });
     res.json({
       ok: true,
       active: true,
@@ -197,7 +197,7 @@ app.post('/session/input/:sessionKey', authMiddleware, async (req, res) => {
       storageState = await entry.context.storageState({ path: storageFileFor(sessionKey) });
     }
 
-    const buf = await entry.page.screenshot({ type: 'jpeg', quality: 75 });
+    const buf = await entry.page.screenshot({ type: 'jpeg', quality: 90 });
     res.json({
       ok: true,
       connected,
@@ -228,4 +228,5 @@ app.delete('/session/logout/:sessionKey', authMiddleware, async (req, res) => {
 
 app.listen(PORT, () => {
   console.log(`Meta Infinity Social Bridge running on port ${PORT}`);
+  getBrowser().catch(() => {});
 });
