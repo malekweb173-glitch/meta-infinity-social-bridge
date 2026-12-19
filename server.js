@@ -226,6 +226,144 @@ app.delete('/session/logout/:sessionKey', authMiddleware, async (req, res) => {
   }
 });
 
+const LOGIN_SELECTORS = {
+  meta: {
+    user: 'input[name="email"], #email',
+    pass: 'input[name="pass"], #pass',
+    submit: 'button[name="login"], #loginbutton, button[type="submit"]',
+    otp: 'input[name="approvals_code"], input[type="text"], input[type="number"]',
+  },
+  google: {
+    user: 'input[type="email"], #identifierId',
+    nextUser: '#identifierNext button, button:has-text("Next"), button:has-text("التالي")',
+    pass: 'input[type="password"]',
+    submit: '#passwordNext button, button[type="submit"]',
+    otp: 'input[type="tel"], input[name="totpPin"]',
+  },
+  tiktok: {
+    user: 'input[name="email"], input[type="text"]',
+    pass: 'input[type="password"]',
+    submit: 'button[type="submit"]',
+    otp: 'input[type="text"], input[type="number"]',
+  },
+  snapchat: {
+    user: 'input[name="accountIdentifier"], input[type="text"]',
+    pass: 'input[name="password"], input[type="password"]',
+    submit: 'button[type="submit"]',
+    otp: 'input[type="text"], input[type="number"]',
+  },
+  x: {
+    user: 'input[autocomplete="username"], input[name="text"]',
+    nextUser: 'button:has-text("Next"), button:has-text("التالي")',
+    pass: 'input[name="password"], input[type="password"]',
+    submit: 'button[data-testid="LoginForm_Login_Button"], button[type="submit"]',
+    otp: 'input[data-testid="ocfEnterTextTextInput"], input[type="text"]',
+  },
+  pinterest: {
+    user: '#email, input[type="email"]',
+    pass: '#password, input[type="password"]',
+    submit: 'button[type="submit"]',
+    otp: 'input[type="text"], input[type="number"]',
+  },
+};
+
+app.post('/session/login', authMiddleware, async (req, res) => {
+  try {
+    const sessionKey = sanitizeKey(req.body.session_key);
+    const platform = String(req.body.platform || 'meta').toLowerCase();
+    const email = String(req.body.email || '');
+    const password = String(req.body.password || '');
+    if (!sessionKey || !PLATFORM_URLS[platform] || !email || !password) {
+      return res.status(400).json({ ok: false, error: 'Missing required credentials' });
+    }
+
+    const browser = await getBrowser();
+    const stateFile = storageFileFor(sessionKey);
+    const context = await browser.newContext({
+      viewport: { width: 1280, height: 800 },
+      locale: req.body.locale === 'ar' ? 'ar-AE' : 'en-US',
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
+    });
+    const page = await context.newPage();
+    await page.goto(PLATFORM_URLS[platform], { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+
+    const sel = LOGIN_SELECTORS[platform];
+    await page.waitForSelector(sel.user, { timeout: 12000 }).catch(() => {});
+    if (await page.locator(sel.user).first().isVisible().catch(() => false)) {
+      await page.locator(sel.user).first().fill(email);
+    }
+
+    if (sel.nextUser) {
+      const nextBtn = page.locator(sel.nextUser).first();
+      if (await nextBtn.isVisible().catch(() => false)) {
+        await nextBtn.click();
+        await page.waitForTimeout(1200);
+      }
+    }
+
+    await page.waitForSelector(sel.pass, { timeout: 10000 }).catch(() => {});
+    if (await page.locator(sel.pass).first().isVisible().catch(() => false)) {
+      await page.locator(sel.pass).first().fill(password);
+    }
+
+    if (await page.locator(sel.submit).first().isVisible().catch(() => false)) {
+      await page.locator(sel.submit).first().click();
+    } else {
+      await page.keyboard.press('Enter');
+    }
+
+    await page.waitForTimeout(3500);
+    const cookies = await context.cookies();
+    const connected = detectLoggedIn(platform, page.url(), cookies);
+
+    if (connected) {
+      const storageState = await context.storageState({ path: stateFile });
+      activeSessions.set(sessionKey, { context, page, platform, connected: true, updatedAt: Date.now() });
+      return res.json({ ok: true, connected: true, needs_otp: false, storage_state: storageState });
+    }
+
+    const otpVisible = await page.locator(sel.otp).first().isVisible().catch(() => false);
+    activeSessions.set(sessionKey, { context, page, platform, connected: false, updatedAt: Date.now() });
+    return res.json({
+      ok: true,
+      connected: false,
+      needs_otp: otpVisible,
+      url: page.url(),
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+app.post('/session/otp', authMiddleware, async (req, res) => {
+  try {
+    const sessionKey = sanitizeKey(req.body.session_key);
+    const code = String(req.body.code || '').trim();
+    const entry = activeSessions.get(sessionKey);
+    if (!entry) return res.status(404).json({ ok: false, error: 'Session expired' });
+
+    const sel = LOGIN_SELECTORS[entry.platform];
+    if (sel && sel.otp && await entry.page.locator(sel.otp).first().isVisible().catch(() => false)) {
+      await entry.page.locator(sel.otp).first().fill(code);
+      await entry.page.keyboard.press('Enter');
+      await entry.page.waitForTimeout(3500);
+    }
+
+    const cookies = await entry.context.cookies();
+    const connected = detectLoggedIn(entry.platform, entry.page.url(), cookies);
+    entry.connected = connected;
+
+    let storageState = null;
+    if (connected) {
+      storageState = await entry.context.storageState({ path: storageFileFor(sessionKey) });
+    }
+
+    return res.json({ ok: true, connected, storage_state: storageState });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
 app.listen(PORT, () => {
   console.log(`Meta Infinity Social Bridge running on port ${PORT}`);
   getBrowser().catch(() => {});
