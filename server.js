@@ -1,379 +1,300 @@
 const express = require('express');
-const cors = require('cors');
-const fs = require('fs');
-const path = require('path');
 const { chromium } = require('playwright');
 
 const app = express();
-app.use(cors());
 app.use(express.json({ limit: '5mb' }));
 
-const PORT = process.env.PORT || 10000;
+const PORT = Number(process.env.PORT || 10000);
 const BRIDGE_SECRET = process.env.BRIDGE_SECRET || '';
-const SESSIONS_DIR = path.join(__dirname, 'sessions');
-if (!fs.existsSync(SESSIONS_DIR)) fs.mkdirSync(SESSIONS_DIR, { recursive: true });
+const MAX_CONCURRENT_CONTEXTS = 10;
+const IDLE_TTL_MS = 15 * 60 * 1000;
 
 const PLATFORM_URLS = {
-  meta: 'https://www.facebook.com/login',
+  meta: 'https://m.facebook.com/login',
   google: 'https://accounts.google.com/ServiceLogin?continue=https://ads.google.com/',
-  tiktok: 'https://ads.tiktok.com/i18n/login',
-  snapchat: 'https://accounts.snapchat.com/accounts/login',
+  tiktok: 'https://www.tiktok.com/login/qrcode',
+  snapchat: 'https://accounts.snapchat.com/accounts/v2/login',
   x: 'https://x.com/i/flow/login',
   pinterest: 'https://www.pinterest.com/login/',
 };
 
-// Strictly isolated per-tenant/per-branch/per-platform active contexts
-const activeSessions = new Map();
-let browserInstance = null;
+// Single shared Chromium process (~120MB) + isolated BrowserContext (~25MB) per tenant
+let sharedBrowser = null;
+let browserLaunching = null;
+const sessions = new Map();
 
-async function getBrowser() {
-  if (!browserInstance || !browserInstance.isConnected()) {
-    browserInstance = await chromium.launch({
-      headless: true,
-      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'],
-    });
-  }
-  return browserInstance;
-}
-
-function sanitizeKey(raw) {
-  return String(raw || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 96);
-}
-
-function storageFileFor(sessionKey) {
-  return path.join(SESSIONS_DIR, `${sessionKey}.json`);
-}
-
-function authMiddleware(req, res, next) {
+function checkAuth(req, res, next) {
   if (!BRIDGE_SECRET) return next();
-  const provided = req.headers['x-bridge-secret'] || req.query.secret || '';
+  const provided = req.headers['x-bridge-secret'] || '';
   if (provided !== BRIDGE_SECRET) {
-    return res.status(403).json({ ok: false, error: 'Unauthorized bridge client' });
+    return res.status(401).json({ ok: false, error: 'Unauthorized bridge secret' });
   }
-  next();
+  return next();
 }
 
-function detectLoggedIn(platform, url, cookies) {
-  const u = (url || '').toLowerCase();
-  const names = new Set((cookies || []).map(c => c.name));
+async function getSharedBrowser() {
+  if (sharedBrowser && sharedBrowser.isConnected()) {
+    return sharedBrowser;
+  }
+  if (browserLaunching) {
+    return browserLaunching;
+  }
+  browserLaunching = chromium.launch({
+    headless: true,
+    args: [
+      '--no-sandbox',
+      '--disable-setuid-sandbox',
+      '--disable-dev-shm-usage',
+      '--disable-gpu',
+      '--disable-extensions',
+      '--disable-background-networking',
+      '--disable-default-apps',
+      '--disable-sync',
+      '--disable-translate',
+      '--mute-audio',
+      '--no-first-run',
+      '--disable-blink-features=AutomationControlled',
+      '--renderer-process-limit=2',
+    ],
+  }).then((b) => {
+    sharedBrowser = b;
+    b.on('disconnected', () => {
+      sharedBrowser = null;
+      sessions.clear();
+    });
+    browserLaunching = null;
+    return b;
+  }).catch((err) => {
+    browserLaunching = null;
+    throw err;
+  });
+  return browserLaunching;
+}
+
+async function closeSession(sessionKey) {
+  const s = sessions.get(sessionKey);
+  if (!s) return;
+  sessions.delete(sessionKey);
+  try {
+    await s.context.close();
+  } catch (_) {}
+}
+
+async function evictIfNeeded() {
+  const now = Date.now();
+  for (const [key, s] of sessions.entries()) {
+    if (now - s.lastActive > IDLE_TTL_MS) {
+      await closeSession(key);
+    }
+  }
+  if (sessions.size >= MAX_CONCURRENT_CONTEXTS) {
+    let oldestKey = null;
+    let oldestTime = Infinity;
+    for (const [key, s] of sessions.entries()) {
+      if (s.lastActive < oldestTime) {
+        oldestTime = s.lastActive;
+        oldestKey = key;
+      }
+    }
+    if (oldestKey) {
+      await closeSession(oldestKey);
+    }
+  }
+}
+
+setInterval(() => {
+  evictIfNeeded().catch(() => {});
+}, 60 * 1000).unref();
+
+async function isLoggedIn(platform, page, context) {
+  const url = (page.url() || '').toLowerCase();
+  const cookies = await context.cookies();
+  const names = new Set(cookies.map((c) => c.name));
+
   if (platform === 'meta') {
-    return names.has('c_user') && names.has('xs') && !u.includes('/login');
+    if (names.has('c_user') && names.has('xs') && !url.includes('/login') && !url.includes('/checkpoint')) {
+      return true;
+    }
+    return false;
   }
   if (platform === 'google') {
-    return (names.has('SID') || names.has('SAPISID')) && u.includes('ads.google.com');
+    return (names.has('SID') || names.has('SSID')) && (url.includes('ads.google.com') || url.includes('myaccount.google.com'));
   }
   if (platform === 'tiktok') {
-    return (names.has('sessionid') || names.has('sessionid_ads')) && !u.includes('/login');
-  }
-  if (platform === 'snapchat') {
-    return names.has('sc-a-session') && !u.includes('/login');
+    return (names.has('sessionid') || names.has('sid_tt')) && !url.includes('/login');
   }
   if (platform === 'x') {
-    return names.has('auth_token') && !u.includes('/flow/login');
+    return names.has('auth_token') && !url.includes('/login');
+  }
+  if (platform === 'snapchat') {
+    return url.includes('ads.snapchat.com') || (names.has('sc-a-session') && !url.includes('/login'));
   }
   if (platform === 'pinterest') {
-    return names.has('_pinterest_sess') && !u.includes('/login');
+    return names.has('_pinterest_sess') && !url.includes('/login');
   }
   return false;
 }
 
-app.get('/health', (req, res) => {
-  res.json({ ok: true, service: 'meta-infinity-social-bridge', sessions: activeSessions.size });
+async function takeFastScreenshot(page) {
+  const buf = await page.screenshot({ type: 'jpeg', quality: 65 });
+  return buf.toString('base64');
+}
+
+async function createIsolatedSession(sessionKey, platform, storageState, locale) {
+  await closeSession(sessionKey);
+  await evictIfNeeded();
+
+  const browser = await getSharedBrowser();
+  const lang = locale === 'en' ? 'en-US' : 'ar-EG';
+  const contextOptions = {
+    viewport: { width: 920, height: 620 },
+    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    locale: lang,
+    extraHTTPHeaders: {
+      'Accept-Language': locale === 'en' ? 'en-US,en;q=0.9' : 'ar-EG,ar;q=0.9,en-US;q=0.8,en;q=0.7',
+    },
+  };
+  if (storageState && typeof storageState === 'object') {
+    contextOptions.storageState = storageState;
+  }
+
+  const context = await browser.newContext(contextOptions);
+  await context.addInitScript(() => {
+    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+    if (!window.chrome) window.chrome = { runtime: {} };
+  });
+
+  const page = await context.newPage();
+  page.setDefaultTimeout(20000);
+
+  // Block heavy media/fonts to save RAM and load login pages 5x faster
+  await page.route('**/*', (route) => {
+    const type = route.request().resourceType();
+    if (type === 'media' || type === 'font') {
+      return route.abort();
+    }
+    return route.continue();
+  });
+
+  const entry = { context, page, platform, lastActive: Date.now() };
+  sessions.set(sessionKey, entry);
+  return entry;
+}
+
+app.get('/health', (_req, res) => {
+  res.json({
+    ok: true,
+    service: 'meta-infinity-social-bridge',
+    sessions: sessions.size,
+    browser_alive: Boolean(sharedBrowser && sharedBrowser.isConnected()),
+  });
 });
 
-app.post('/session/start', authMiddleware, async (req, res) => {
+app.post('/session/start', checkAuth, async (req, res) => {
+  const { session_key: sessionKey, platform = 'meta', storage_state: storageState = null, locale = 'ar' } = req.body || {};
+  if (!sessionKey) {
+    return res.status(400).json({ ok: false, error: 'Missing session_key' });
+  }
+
   try {
-    const sessionKey = sanitizeKey(req.body.session_key);
-    const platform = String(req.body.platform || 'meta').toLowerCase();
-    if (!sessionKey || !PLATFORM_URLS[platform]) {
-      return res.status(400).json({ ok: false, error: 'Invalid session_key or platform' });
+    let entry = sessions.get(sessionKey);
+    if (!entry || entry.platform !== platform || entry.page.isClosed()) {
+      entry = await createIsolatedSession(sessionKey, platform, storageState, locale);
+      const targetUrl = PLATFORM_URLS[platform] || PLATFORM_URLS.meta;
+      await entry.page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 22000 }).catch(() => {});
+      await entry.page.waitForTimeout(700);
     }
+    entry.lastActive = Date.now();
 
-    if (activeSessions.has(sessionKey)) {
-      const existing = activeSessions.get(sessionKey);
-      const buf = await existing.page.screenshot({ type: 'jpeg', quality: 75 });
-      return res.json({
-        ok: true,
-        connected: existing.connected,
-        url: existing.page.url(),
-        screenshot: `data:image/jpeg;base64,${buf.toString('base64')}`,
-      });
-    }
-
-    const browser = await getBrowser();
-    const stateFile = storageFileFor(sessionKey);
-    const contextOptions = {
-      viewport: { width: 960, height: 640 },
-      locale: req.body.locale === 'ar' ? 'ar-AE' : 'en-US',
+    const connected = await isLoggedIn(platform, entry.page, entry.context);
+    const screenshot = await takeFastScreenshot(entry.page);
+    const payload = {
+      ok: true,
+      session_key: sessionKey,
+      platform,
+      connected,
+      url: entry.page.url(),
+      screenshot,
     };
-    if (req.body.storage_state && typeof req.body.storage_state === 'object') {
-      fs.writeFileSync(stateFile, JSON.stringify(req.body.storage_state));
-      contextOptions.storageState = stateFile;
-    } else if (fs.existsSync(stateFile)) {
-      contextOptions.storageState = stateFile;
-    }
-
-    const context = await browser.newContext(contextOptions);
-    const page = await context.newPage();
-    await page.goto(PLATFORM_URLS[platform], { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
-
-    const cookies = await context.cookies();
-    const connected = detectLoggedIn(platform, page.url(), cookies);
-    let storageState = null;
     if (connected) {
-      storageState = await context.storageState({ path: stateFile });
+      payload.storage_state = await entry.context.storageState();
     }
-
-    activeSessions.set(sessionKey, { context, page, platform, connected, updatedAt: Date.now() });
-    const buf = await page.screenshot({ type: 'jpeg', quality: 65 });
-
-    res.json({
-      ok: true,
-      connected,
-      storage_state: storageState,
-      url: page.url(),
-      screenshot: `data:image/jpeg;base64,${buf.toString('base64')}`,
-    });
+    return res.json(payload);
   } catch (err) {
-    res.status(500).json({ ok: false, error: err.message });
+    await closeSession(sessionKey);
+    return res.status(500).json({ ok: false, error: String(err && err.message ? err.message : err) });
   }
 });
 
-app.get('/session/viewport/:sessionKey', authMiddleware, async (req, res) => {
+app.get('/session/viewport/:sessionKey', checkAuth, async (req, res) => {
+  const { sessionKey } = req.params;
+  const entry = sessions.get(sessionKey);
+  if (!entry || entry.page.isClosed()) {
+    return res.status(404).json({ ok: false, error: 'Session expired or not started' });
+  }
   try {
-    const sessionKey = sanitizeKey(req.params.sessionKey);
-    const entry = activeSessions.get(sessionKey);
-    if (!entry) {
-      const existsOnDisk = fs.existsSync(storageFileFor(sessionKey));
-      return res.json({ ok: true, active: false, connected: existsOnDisk });
-    }
-
-    entry.updatedAt = Date.now();
-    const cookies = await entry.context.cookies();
-    const connected = detectLoggedIn(entry.platform, entry.page.url(), cookies);
-    entry.connected = connected;
-
-    let storageState = null;
-    if (connected) {
-      storageState = await entry.context.storageState({ path: storageFileFor(sessionKey) });
-    }
-
-    const buf = await entry.page.screenshot({ type: 'jpeg', quality: 65 });
-    res.json({
+    entry.lastActive = Date.now();
+    const connected = await isLoggedIn(entry.platform, entry.page, entry.context);
+    const screenshot = await takeFastScreenshot(entry.page);
+    const payload = {
       ok: true,
-      active: true,
       connected,
-      storage_state: storageState,
       url: entry.page.url(),
-      screenshot: `data:image/jpeg;base64,${buf.toString('base64')}`,
-    });
+      screenshot,
+    };
+    if (connected) {
+      payload.storage_state = await entry.context.storageState();
+    }
+    return res.json(payload);
   } catch (err) {
-    res.status(500).json({ ok: false, error: err.message });
+    return res.status(500).json({ ok: false, error: String(err && err.message ? err.message : err) });
   }
 });
 
-app.post('/session/input/:sessionKey', authMiddleware, async (req, res) => {
-  try {
-    const sessionKey = sanitizeKey(req.params.sessionKey);
-    const entry = activeSessions.get(sessionKey);
-    if (!entry) return res.status(404).json({ ok: false, error: 'Session not active' });
+app.post('/session/input/:sessionKey', checkAuth, async (req, res) => {
+  const { sessionKey } = req.params;
+  const entry = sessions.get(sessionKey);
+  if (!entry || entry.page.isClosed()) {
+    return res.status(404).json({ ok: false, error: 'Session not found' });
+  }
 
-    const { type, x, y, text, key } = req.body;
+  const { type, x, y, text, key } = req.body || {};
+  try {
+    entry.lastActive = Date.now();
     if (type === 'click' && typeof x === 'number' && typeof y === 'number') {
-      await entry.page.mouse.click(x, y);
-      await entry.page.waitForTimeout(100);
-    } else if (type === 'type' && typeof text === 'string') {
-      await entry.page.keyboard.type(text, { delay: 5 });
-    } else if (type === 'key' && typeof key === 'string') {
+      await entry.page.mouse.click(Math.round(x), Math.round(y));
+    } else if (type === 'type' && typeof text === 'string' && text.length > 0) {
+      await entry.page.keyboard.type(text, { delay: 12 });
+    } else if (type === 'key' && typeof key === 'string' && key.length > 0) {
       await entry.page.keyboard.press(key);
-      await entry.page.waitForTimeout(120);
+    } else if (type === 'reload') {
+      await entry.page.reload({ waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {});
     }
 
-    const cookies = await entry.context.cookies();
-    const connected = detectLoggedIn(entry.platform, entry.page.url(), cookies);
-    entry.connected = connected;
-    let storageState = null;
-    if (connected) {
-      storageState = await entry.context.storageState({ path: storageFileFor(sessionKey) });
-    }
-
-    const buf = await entry.page.screenshot({ type: 'jpeg', quality: 65 });
-    res.json({
+    await entry.page.waitForTimeout(300);
+    const connected = await isLoggedIn(entry.platform, entry.page, entry.context);
+    const screenshot = await takeFastScreenshot(entry.page);
+    const payload = {
       ok: true,
       connected,
-      storage_state: storageState,
       url: entry.page.url(),
-      screenshot: `data:image/jpeg;base64,${buf.toString('base64')}`,
-    });
-  } catch (err) {
-    res.status(500).json({ ok: false, error: err.message });
-  }
-});
-
-app.delete('/session/logout/:sessionKey', authMiddleware, async (req, res) => {
-  try {
-    const sessionKey = sanitizeKey(req.params.sessionKey);
-    const entry = activeSessions.get(sessionKey);
-    if (entry) {
-      await entry.context.close().catch(() => {});
-      activeSessions.delete(sessionKey);
-    }
-    const file = storageFileFor(sessionKey);
-    if (fs.existsSync(file)) fs.unlinkSync(file);
-    res.json({ ok: true });
-  } catch (err) {
-    res.status(500).json({ ok: false, error: err.message });
-  }
-});
-
-const LOGIN_SELECTORS = {
-  meta: {
-    user: 'input[name="email"], #email',
-    pass: 'input[name="pass"], #pass',
-    submit: 'button[name="login"], #loginbutton, button[type="submit"]',
-    otp: 'input[name="approvals_code"], input[name="code"], input[autocomplete="one-time-code"]',
-    continueBtn: 'button[name="submit[Continue]"], button:has-text("Continue"), button:has-text("متابعة"), button:has-text("Trust")',
-  },
-  google: {
-    user: 'input[type="email"], #identifierId',
-    nextUser: '#identifierNext button, button:has-text("Next"), button:has-text("التالي")',
-    pass: 'input[type="password"]',
-    submit: '#passwordNext button, button[type="submit"]',
-    otp: 'input[type="tel"], input[name="totpPin"]',
-  },
-  tiktok: {
-    user: 'input[name="email"], input[type="text"]',
-    pass: 'input[type="password"]',
-    submit: 'button[type="submit"]',
-    otp: 'input[name="code"], input[autocomplete="one-time-code"]',
-  },
-  snapchat: {
-    user: 'input[name="accountIdentifier"], input[type="text"]',
-    pass: 'input[name="password"], input[type="password"]',
-    submit: 'button[type="submit"]',
-    otp: 'input[name="code"], input[autocomplete="one-time-code"]',
-  },
-  x: {
-    user: 'input[autocomplete="username"], input[name="text"]',
-    nextUser: 'button:has-text("Next"), button:has-text("التالي")',
-    pass: 'input[name="password"], input[type="password"]',
-    submit: 'button[data-testid="LoginForm_Login_Button"], button[type="submit"]',
-    otp: 'input[data-testid="ocfEnterTextTextInput"]',
-  },
-  pinterest: {
-    user: '#email, input[type="email"]',
-    pass: '#password, input[type="password"]',
-    submit: 'button[type="submit"]',
-    otp: 'input[name="code"], input[autocomplete="one-time-code"]',
-  },
-};
-
-app.post('/session/login', authMiddleware, async (req, res) => {
-  try {
-    const sessionKey = sanitizeKey(req.body.session_key);
-    const platform = String(req.body.platform || 'meta').toLowerCase();
-    const email = String(req.body.email || '');
-    const password = String(req.body.password || '');
-    if (!sessionKey || !PLATFORM_URLS[platform] || !email || !password) {
-      return res.status(400).json({ ok: false, error: 'Missing required credentials' });
-    }
-
-    const browser = await getBrowser();
-    const stateFile = storageFileFor(sessionKey);
-    const context = await browser.newContext({
-      viewport: { width: 1280, height: 800 },
-      locale: req.body.locale === 'ar' ? 'ar-AE' : 'en-US',
-      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
-    });
-    const page = await context.newPage();
-    await page.goto(PLATFORM_URLS[platform], { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
-
-    const sel = LOGIN_SELECTORS[platform];
-    await page.waitForSelector(sel.user, { timeout: 12000 }).catch(() => {});
-    if (await page.locator(sel.user).first().isVisible().catch(() => false)) {
-      await page.locator(sel.user).first().fill(email);
-    }
-
-    if (sel.nextUser) {
-      const nextBtn = page.locator(sel.nextUser).first();
-      if (await nextBtn.isVisible().catch(() => false)) {
-        await nextBtn.click();
-        await page.waitForTimeout(1200);
-      }
-    }
-
-    await page.waitForSelector(sel.pass, { timeout: 10000 }).catch(() => {});
-    if (await page.locator(sel.pass).first().isVisible().catch(() => false)) {
-      await page.locator(sel.pass).first().fill(password);
-    }
-
-    if (await page.locator(sel.submit).first().isVisible().catch(() => false)) {
-      await page.locator(sel.submit).first().click();
-    } else {
-      await page.keyboard.press('Enter');
-    }
-
-    await page.waitForTimeout(3500);
-    const cookies = await context.cookies();
-    const connected = detectLoggedIn(platform, page.url(), cookies);
-
+      screenshot,
+    };
     if (connected) {
-      const storageState = await context.storageState({ path: stateFile });
-      activeSessions.set(sessionKey, { context, page, platform, connected: true, updatedAt: Date.now() });
-      return res.json({ ok: true, connected: true, needs_otp: false, storage_state: storageState });
+      payload.storage_state = await entry.context.storageState();
     }
-
-    const otpVisible = await page.locator(sel.otp).first().isVisible().catch(() => false);
-    const otpPrompt = otpVisible
-      ? (await page.locator('h2, h1, [role="heading"]').first().innerText().catch(() => ''))
-      : '';
-    activeSessions.set(sessionKey, { context, page, platform, connected: false, updatedAt: Date.now() });
-    return res.json({
-      ok: true,
-      connected: false,
-      needs_otp: otpVisible,
-      otp_prompt: otpPrompt ? otpPrompt.trim().slice(0, 180) : null,
-      url: page.url(),
-    });
+    return res.json(payload);
   } catch (err) {
-    res.status(500).json({ ok: false, error: err.message });
+    return res.status(500).json({ ok: false, error: String(err && err.message ? err.message : err) });
   }
 });
 
-app.post('/session/otp', authMiddleware, async (req, res) => {
-  try {
-    const sessionKey = sanitizeKey(req.body.session_key);
-    const code = String(req.body.code || '').trim();
-    const entry = activeSessions.get(sessionKey);
-    if (!entry) return res.status(404).json({ ok: false, error: 'Session expired' });
-
-    const sel = LOGIN_SELECTORS[entry.platform];
-    if (sel && sel.otp && await entry.page.locator(sel.otp).first().isVisible().catch(() => false)) {
-      await entry.page.locator(sel.otp).first().fill(code);
-      await entry.page.keyboard.press('Enter');
-      await entry.page.waitForTimeout(3000);
-      if (sel.continueBtn && await entry.page.locator(sel.continueBtn).first().isVisible().catch(() => false)) {
-        await entry.page.locator(sel.continueBtn).first().click();
-        await entry.page.waitForTimeout(2500);
-      }
-    }
-
-    const cookies = await entry.context.cookies();
-    const connected = detectLoggedIn(entry.platform, entry.page.url(), cookies);
-    entry.connected = connected;
-
-    let storageState = null;
-    if (connected) {
-      storageState = await entry.context.storageState({ path: storageFileFor(sessionKey) });
-    }
-
-    return res.json({ ok: true, connected, storage_state: storageState });
-  } catch (err) {
-    res.status(500).json({ ok: false, error: err.message });
-  }
+app.post('/session/logout/:sessionKey', checkAuth, async (req, res) => {
+  const { sessionKey } = req.params;
+  await closeSession(sessionKey);
+  return res.json({ ok: true });
 });
 
 app.listen(PORT, () => {
   console.log(`Meta Infinity Social Bridge running on port ${PORT}`);
-  getBrowser().catch(() => {});
 });
