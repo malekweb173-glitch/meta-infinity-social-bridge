@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: meta-infinity-social-bridge
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: BRIDGE_SECRET
+        generateValue: true

@@ -1,0 +1,14 @@
+{
+  "name": "meta-infinity-social-bridge",
+  "version": "1.0.0",
+  "description": "Isolated Multi-Tenant Cloud Browser Bridge for Meta Infinity ERP SocialAdsHub (Render Ready)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.19.2",
+    "playwright": "^1.48.0"
+  }
+}
