@@ -175,8 +175,24 @@ async function isLoggedIn(platform, page, context) {
 
 async function detectPageDiagnostic(platform, page) {
   const url = (page.url() || '').toLowerCase();
-  const bodyText = await page.evaluate(() => (document.body ? document.body.innerText : '')).catch(() => '');
-  const snippet = String(bodyText || '').replace(/\s+/g, ' ').trim().slice(0, 260);
+  const alertText = await page.evaluate(() => {
+    const selectors = [
+      '[role="alert"]',
+      '#login_error',
+      '[data-sigil="m_login_notice"]',
+      '[aria-live="assertive"]',
+      '.Ekjuhf',
+    ];
+    for (const s of selectors) {
+      const el = document.querySelector(s);
+      if (el && el.innerText && el.innerText.trim().length > 2) {
+        return el.innerText.trim();
+      }
+    }
+    return '';
+  }).catch(() => '');
+
+  const snippet = String(alertText || '').replace(/\s+/g, ' ').trim().slice(0, 240);
   const otpInput = await page.$('input[name="approvals_code"], input[name="code"], input[autocomplete="one-time-code"], input[name="pin"], input[type="tel"]').catch(() => null);
   const needsOtp = Boolean(otpInput) || url.includes('checkpoint') || url.includes('two_factor') || url.includes('challenge');
   return { url, snippet, needsOtp, hasOtpInput: Boolean(otpInput) };
@@ -254,15 +270,18 @@ app.post('/session/login', checkAuth, async (req, res) => {
     }
 
     const sel = LOGIN_SELECTORS[platform] || LOGIN_SELECTORS.meta;
-    await page.waitForSelector(sel.user, { timeout: 12000 });
-    await page.fill(sel.user, String(email));
+    const userField = page.locator(sel.user).first();
+    await userField.waitFor({ state: 'visible', timeout: 12000 });
+    await userField.click();
+    await userField.fill(String(email));
 
     if (sel.nextAfterUser) {
-      await page.click(sel.nextAfterUser).catch(() => page.keyboard.press('Enter'));
-      await page.waitForTimeout(1800);
+      const nextBtn = page.locator(sel.nextAfterUser).first();
+      await nextBtn.click().catch(() => userField.press('Enter'));
     }
 
-    const passVisible = await page.waitForSelector(sel.pass, { timeout: 8000 }).catch(() => null);
+    const passField = page.locator(sel.pass).first();
+    const passVisible = await passField.waitFor({ state: 'visible', timeout: 10000 }).then(() => true).catch(() => false);
     if (!passVisible) {
       const diag = await detectPageDiagnostic(platform, page);
       return res.json({
@@ -270,14 +289,24 @@ app.post('/session/login', checkAuth, async (req, res) => {
         connected: false,
         needs_otp: diag.needsOtp,
         otp_prompt: diag.snippet || null,
-        error: diag.snippet || 'Password step blocked by platform',
+        error: diag.snippet || null,
         url: diag.url,
       });
     }
 
-    await page.fill(sel.pass, String(password));
-    await page.click(sel.submit).catch(() => page.keyboard.press('Enter'));
-    await page.waitForTimeout(3500);
+    await passField.click();
+    await passField.fill(String(password));
+    const submitLocator = page.locator(
+      platform === 'meta'
+        ? 'button[name="login"], input[name="login"], div[role="button"]:has-text("تسجيل الدخول"), div[role="button"]:has-text("Log in"), button[type="submit"], input[type="submit"]'
+        : sel.submit
+    ).first();
+
+    await Promise.all([
+      page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 7000 }).catch(() => {}),
+      submitLocator.click().catch(() => passField.press('Enter')),
+    ]);
+    await page.waitForTimeout(2000);
 
     if (await isLoggedIn(platform, page, context)) {
       return res.json({ ok: true, connected: true, storage_state: await context.storageState() });
@@ -288,7 +317,7 @@ app.post('/session/login', checkAuth, async (req, res) => {
       ok: true,
       connected: false,
       needs_otp: diag.needsOtp,
-      otp_prompt: diag.needsOtp ? diag.snippet : null,
+      otp_prompt: diag.needsOtp ? (diag.snippet || null) : null,
       error: !diag.needsOtp ? (diag.snippet || null) : null,
       url: diag.url,
     });
