@@ -6,16 +6,53 @@ app.use(express.json({ limit: '5mb' }));
 
 const PORT = Number(process.env.PORT || 10000);
 const BRIDGE_SECRET = process.env.BRIDGE_SECRET || '';
+const PROXY_URL = process.env.BRIDGE_PROXY_URL || '';
 const MAX_CONCURRENT_CONTEXTS = 10;
 const IDLE_TTL_MS = 15 * 60 * 1000;
 
 const PLATFORM_URLS = {
   meta: 'https://m.facebook.com/login',
   google: 'https://accounts.google.com/ServiceLogin?continue=https://ads.google.com/',
-  tiktok: 'https://www.tiktok.com/login/qrcode',
+  tiktok: 'https://www.tiktok.com/login/phone-or-email/email',
   snapchat: 'https://accounts.snapchat.com/accounts/v2/login',
   x: 'https://x.com/i/flow/login',
   pinterest: 'https://www.pinterest.com/login/',
+};
+
+const LOGIN_SELECTORS = {
+  meta: {
+    user: 'input[name="email"], input#m_login_email, input[type="text"]',
+    pass: 'input[name="pass"], input#m_login_password, input[type="password"]',
+    submit: 'button[name="login"], button[type="submit"], input[type="submit"]',
+  },
+  google: {
+    user: 'input[type="email"], input#identifierId',
+    nextAfterUser: '#identifierNext button, button:has-text("Next"), button:has-text("التالي")',
+    pass: 'input[type="password"]',
+    submit: '#passwordNext button, button:has-text("Next"), button:has-text("التالي")',
+  },
+  tiktok: {
+    user: 'input[name="username"], input[type="text"], input[type="email"]',
+    pass: 'input[type="password"]',
+    submit: 'button[type="submit"]',
+  },
+  snapchat: {
+    user: 'input[name="accountIdentifier"], input[type="text"], input[type="email"]',
+    nextAfterUser: 'button[type="submit"]',
+    pass: 'input[type="password"]',
+    submit: 'button[type="submit"]',
+  },
+  x: {
+    user: 'input[autocomplete="username"], input[name="text"]',
+    nextAfterUser: 'button:has-text("Next"), button:has-text("التالي")',
+    pass: 'input[name="password"], input[type="password"]',
+    submit: 'button[data-testid="LoginForm_Login_Button"], button:has-text("Log in"), button:has-text("تسجيل الدخول")',
+  },
+  pinterest: {
+    user: 'input#email, input[name="id"], input[type="email"]',
+    pass: 'input#password, input[name="password"], input[type="password"]',
+    submit: 'button[type="submit"]',
+  },
 };
 
 // Single shared Chromium process (~120MB) + isolated BrowserContext (~25MB) per tenant
@@ -39,7 +76,7 @@ async function getSharedBrowser() {
   if (browserLaunching) {
     return browserLaunching;
   }
-  browserLaunching = chromium.launch({
+  const launchOpts = {
     headless: true,
     args: [
       '--no-sandbox',
@@ -56,7 +93,11 @@ async function getSharedBrowser() {
       '--disable-blink-features=AutomationControlled',
       '--renderer-process-limit=2',
     ],
-  }).then((b) => {
+  };
+  if (PROXY_URL) {
+    launchOpts.proxy = { server: PROXY_URL };
+  }
+  browserLaunching = chromium.launch(launchOpts).then((b) => {
     sharedBrowser = b;
     b.on('disconnected', () => {
       sharedBrowser = null;
@@ -112,10 +153,7 @@ async function isLoggedIn(platform, page, context) {
   const names = new Set(cookies.map((c) => c.name));
 
   if (platform === 'meta') {
-    if (names.has('c_user') && names.has('xs') && !url.includes('/login') && !url.includes('/checkpoint')) {
-      return true;
-    }
-    return false;
+    return names.has('c_user') && names.has('xs') && !url.includes('/login') && !url.includes('/checkpoint');
   }
   if (platform === 'google') {
     return (names.has('SID') || names.has('SSID')) && (url.includes('ads.google.com') || url.includes('myaccount.google.com'));
@@ -133,6 +171,15 @@ async function isLoggedIn(platform, page, context) {
     return names.has('_pinterest_sess') && !url.includes('/login');
   }
   return false;
+}
+
+async function detectPageDiagnostic(platform, page) {
+  const url = (page.url() || '').toLowerCase();
+  const bodyText = await page.evaluate(() => (document.body ? document.body.innerText : '')).catch(() => '');
+  const snippet = String(bodyText || '').replace(/\s+/g, ' ').trim().slice(0, 260);
+  const otpInput = await page.$('input[name="approvals_code"], input[name="code"], input[autocomplete="one-time-code"], input[name="pin"], input[type="tel"]').catch(() => null);
+  const needsOtp = Boolean(otpInput) || url.includes('checkpoint') || url.includes('two_factor') || url.includes('challenge');
+  return { url, snippet, needsOtp, hasOtpInput: Boolean(otpInput) };
 }
 
 async function takeFastScreenshot(page) {
@@ -167,10 +214,9 @@ async function createIsolatedSession(sessionKey, platform, storageState, locale)
   const page = await context.newPage();
   page.setDefaultTimeout(20000);
 
-  // Block heavy media/fonts to save RAM and load login pages 5x faster
+  // Only block heavy audio/video media; keep fonts so Arabic text renders properly
   await page.route('**/*', (route) => {
-    const type = route.request().resourceType();
-    if (type === 'media' || type === 'font') {
+    if (route.request().resourceType() === 'media') {
       return route.abort();
     }
     return route.continue();
@@ -188,6 +234,112 @@ app.get('/health', (_req, res) => {
     sessions: sessions.size,
     browser_alive: Boolean(sharedBrowser && sharedBrowser.isConnected()),
   });
+});
+
+app.post('/session/login', checkAuth, async (req, res) => {
+  const { session_key: sessionKey, platform = 'meta', email, password, storage_state: storageState = null, locale = 'ar' } = req.body || {};
+  if (!sessionKey || !email || !password) {
+    return res.status(400).json({ ok: false, error: 'Missing required fields' });
+  }
+
+  try {
+    const entry = await createIsolatedSession(sessionKey, platform, storageState, locale);
+    const { page, context } = entry;
+    const targetUrl = PLATFORM_URLS[platform] || PLATFORM_URLS.meta;
+    await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 22000 }).catch(() => {});
+    await page.waitForTimeout(800);
+
+    if (await isLoggedIn(platform, page, context)) {
+      return res.json({ ok: true, connected: true, storage_state: await context.storageState() });
+    }
+
+    const sel = LOGIN_SELECTORS[platform] || LOGIN_SELECTORS.meta;
+    await page.waitForSelector(sel.user, { timeout: 12000 });
+    await page.fill(sel.user, String(email));
+
+    if (sel.nextAfterUser) {
+      await page.click(sel.nextAfterUser).catch(() => page.keyboard.press('Enter'));
+      await page.waitForTimeout(1800);
+    }
+
+    const passVisible = await page.waitForSelector(sel.pass, { timeout: 8000 }).catch(() => null);
+    if (!passVisible) {
+      const diag = await detectPageDiagnostic(platform, page);
+      return res.json({
+        ok: true,
+        connected: false,
+        needs_otp: diag.needsOtp,
+        otp_prompt: diag.snippet || null,
+        error: diag.snippet || 'Password step blocked by platform',
+        url: diag.url,
+      });
+    }
+
+    await page.fill(sel.pass, String(password));
+    await page.click(sel.submit).catch(() => page.keyboard.press('Enter'));
+    await page.waitForTimeout(3500);
+
+    if (await isLoggedIn(platform, page, context)) {
+      return res.json({ ok: true, connected: true, storage_state: await context.storageState() });
+    }
+
+    const diag = await detectPageDiagnostic(platform, page);
+    return res.json({
+      ok: true,
+      connected: false,
+      needs_otp: diag.needsOtp,
+      otp_prompt: diag.needsOtp ? diag.snippet : null,
+      error: !diag.needsOtp ? (diag.snippet || null) : null,
+      url: diag.url,
+    });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: String(err && err.message ? err.message : err) });
+  }
+});
+
+app.post('/session/otp', checkAuth, async (req, res) => {
+  const { session_key: sessionKey, platform = 'meta', code } = req.body || {};
+  const entry = sessions.get(sessionKey);
+  if (!entry || entry.page.isClosed()) {
+    return res.status(404).json({ ok: false, error: 'Session expired. Please sign in again.' });
+  }
+
+  try {
+    entry.lastActive = Date.now();
+    const { page, context } = entry;
+    const otpInput = await page.$('input[name="approvals_code"], input[name="code"], input[autocomplete="one-time-code"], input[name="pin"], input[type="tel"], input[type="text"]');
+    if (otpInput) {
+      await otpInput.fill(String(code || ''));
+      await page.keyboard.press('Enter');
+      await page.waitForTimeout(2500);
+    }
+
+    // Handle "Save browser" / "Continue" prompt after 2FA on Meta
+    for (let i = 0; i < 2; i++) {
+      if (await isLoggedIn(platform, page, context)) break;
+      const continueBtn = await page.$('button[name="submit[Continue]"], button[value="Continue"], button[type="submit"], input[type="submit"]');
+      if (continueBtn) {
+        await continueBtn.click().catch(() => {});
+        await page.waitForTimeout(2000);
+      }
+    }
+
+    if (await isLoggedIn(platform, page, context)) {
+      return res.json({ ok: true, connected: true, storage_state: await context.storageState() });
+    }
+
+    const diag = await detectPageDiagnostic(platform, page);
+    return res.json({
+      ok: true,
+      connected: false,
+      needs_otp: diag.needsOtp,
+      otp_prompt: diag.snippet || null,
+      error: !diag.needsOtp ? (diag.snippet || null) : null,
+      url: diag.url,
+    });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: String(err && err.message ? err.message : err) });
+  }
 });
 
 app.post('/session/start', checkAuth, async (req, res) => {
